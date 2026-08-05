@@ -217,6 +217,150 @@ def _compiled_sample_vision() -> Any:
     return _FUSED_VISION_COMPILED or None
 
 
+def _exit_visible_fused(
+    sim: "TorchSimulator",
+    xs: torch.Tensor,
+    ys: torch.Tensor,
+    headings: torch.Tensor,
+    exit_pos: torch.Tensor,
+    wall_bool: torch.Tensor,
+) -> torch.Tensor:
+    """
+    Vectorized line-of-sight check for the vision goal: the exit is "seen"
+    when its tile lies within the agent's vision range and arc and an
+    unobstructed supercover ray from (xs, ys) reaches it before any wall.
+
+    Mirrors the tile-by-tile march of ``_sample_vision_fused`` but along a
+    single ray aimed at the exit tile center, so it fuses cleanly under
+    ``torch.compile``.
+    """
+    n: int = int(xs.shape[0])
+    if n == 0:
+        return torch.zeros(0, dtype=torch.bool, device=sim.device)
+
+    h: int = int(wall_bool.shape[1])
+    w: int = int(wall_bool.shape[2])
+    device = sim.device
+    dtype = sim.dtype
+
+    ex: torch.Tensor = exit_pos[:, 0]
+    ey: torch.Tensor = exit_pos[:, 1]
+    ex_c: torch.Tensor = ex.to(dtype) + 0.5
+    ey_c: torch.Tensor = ey.to(dtype) + 0.5
+
+    dx: torch.Tensor = ex_c - xs
+    dy: torch.Tensor = ey_c - ys
+    dist: torch.Tensor = torch.sqrt((dx * dx) + (dy * dy))
+    in_range: torch.Tensor = dist <= sim.max_dist
+
+    target_angle: torch.Tensor = torch.atan2(dy, dx)
+    delta: torch.Tensor = (target_angle - headings) % sim.two_pi
+    delta = torch.where(delta > math.pi, delta - sim.two_pi, delta)
+    in_arc: torch.Tensor = delta.abs() <= sim.half_arc
+
+    zero: torch.Tensor = torch.zeros(n, dtype=dtype, device=device)
+    one: torch.Tensor = torch.ones(n, dtype=dtype, device=device)
+
+    safe: torch.Tensor = dist > 1e-9
+    dir_x: torch.Tensor = torch.where(safe, dx / dist, zero)
+    dir_y: torch.Tensor = torch.where(safe, dy / dist, zero)
+
+    tile_x: torch.Tensor = torch.floor(xs).to(torch.int64)
+    tile_y: torch.Tensor = torch.floor(ys).to(torch.int64)
+    rows: torch.Tensor = torch.arange(n, device=device)
+
+    at_exit: torch.Tensor = (tile_x == ex) & (tile_y == ey)
+    visible: torch.Tensor = at_exit
+    done: torch.Tensor = at_exit.clone()
+
+    step_x: torch.Tensor = torch.where(
+        dir_x > 0.0, one, torch.where(dir_x < 0.0, -one, zero)
+    ).to(torch.int64)
+    step_y: torch.Tensor = torch.where(
+        dir_y > 0.0, one, torch.where(dir_y < 0.0, -one, zero)
+    ).to(torch.int64)
+
+    inf: torch.Tensor = torch.tensor(float("inf"), dtype=dtype, device=device)
+    t_delta_x: torch.Tensor = torch.where(
+        dir_x.abs() > 1e-9, (one / dir_x).abs(), inf
+    )
+    t_delta_y: torch.Tensor = torch.where(
+        dir_y.abs() > 1e-9, (one / dir_y).abs(), inf
+    )
+    t_max_x: torch.Tensor = torch.where(
+        step_x > 0,
+        (tile_x.to(dtype) + one - xs) / dir_x,
+        torch.where(
+            step_x < 0,
+            (tile_x.to(dtype) - xs) / dir_x,
+            inf,
+        ),
+    )
+    t_max_y: torch.Tensor = torch.where(
+        step_y > 0,
+        (tile_y.to(dtype) + one - ys) / dir_y,
+        torch.where(
+            step_y < 0,
+            (tile_y.to(dtype) - ys) / dir_y,
+            inf,
+        ),
+    )
+
+    max_iter: int = int(2.0 * sim.max_dist) + 4
+
+    for _ in range(max_iter):
+        active: torch.Tensor = ~done
+        move_x: torch.Tensor = (t_max_x < t_max_y) & active
+        hit_t: torch.Tensor = torch.where(move_x, t_max_x, t_max_y)
+        tile_x = torch.where(move_x, tile_x + step_x, tile_x)
+        tile_y = torch.where(move_x, tile_y, tile_y + step_y)
+        t_max_x = torch.where(move_x, t_max_x + t_delta_x, t_max_x)
+        t_max_y = torch.where(move_x, t_max_y, t_max_y + t_delta_y)
+
+        out_of_range: torch.Tensor = active & (hit_t > sim.max_dist)
+
+        inb: torch.Tensor = (
+            (tile_x >= 0) & (tile_x < w) & (tile_y >= 0) & (tile_y < h)
+        )
+        txc: torch.Tensor = tile_x.clamp(0, w - 1)
+        tyc: torch.Tensor = tile_y.clamp(0, h - 1)
+        is_wall: torch.Tensor = wall_bool[rows, tyc, txc].to(torch.bool)
+
+        hit_exit: torch.Tensor = (
+            active & ~out_of_range & (tile_x == ex) & (tile_y == ey)
+        )
+        blocked: torch.Tensor = (
+            active & ~out_of_range & ~hit_exit & (inb & is_wall)
+        )
+        edge: torch.Tensor = (
+            active & ~out_of_range & ~hit_exit & ~inb
+        )
+
+        visible = visible | hit_exit
+        done = done | out_of_range | hit_exit | blocked | edge
+
+    return visible & in_range & in_arc
+
+
+_EXIT_VISIBLE_COMPILED: Any = None
+
+
+def _compiled_exit_visible() -> Any:
+    """
+    Lazily compiles the fused exit line-of-sight check. Only used on CUDA;
+    any compilation failure caches a False so the eager path is used instead.
+    """
+    global _EXIT_VISIBLE_COMPILED
+
+    if _EXIT_VISIBLE_COMPILED is None and _TORCH_OK:
+        try:
+            _EXIT_VISIBLE_COMPILED = torch.compile(_exit_visible_fused)
+        except Exception:
+            _EXIT_VISIBLE_COMPILED = False
+
+    return _EXIT_VISIBLE_COMPILED or None
+
+
 class TorchAgentModule(nn.Module):
     """
     MLP mirroring :class:`Agent` but as torch parameters for GPU forward pass.
@@ -286,6 +430,7 @@ class TorchSimulator:
         half_arc: float = math.radians(
             float(config.VISION_ARC_ANGLE) / 2.0
         )
+        self.half_arc: float = half_arc
         if self.num_rays > 1:
             step: float = (2.0 * half_arc) / float(self.num_rays - 1)
             offsets: List[float] = [
@@ -329,6 +474,30 @@ class TorchSimulator:
                 except Exception:
                     pass
         return self._sample_vision_eager(xs, ys, headings, wall_bool)
+
+    def exit_visible(
+        self,
+        xs: torch.Tensor,
+        ys: torch.Tensor,
+        headings: torch.Tensor,
+        exit_pos: torch.Tensor,
+        wall_bool: torch.Tensor
+    ) -> torch.Tensor:
+        """
+        Returns a (N,) bool: the exit tile is within the agent's vision
+        range and arc with an unobstructed ray to it. The run counts as
+        complete the moment the exit is seen, not touched.
+        """
+        if getattr(self.device, "type", "cpu") == "cuda":
+            fused = _compiled_exit_visible()
+            if fused is not None:
+                try:
+                    return fused(
+                        self, xs, ys, headings, exit_pos, wall_bool
+                    )
+                except Exception:
+                    pass
+        return _exit_visible_fused(xs, ys, headings, exit_pos, wall_bool)
 
     def _sample_vision_eager(
         self,
@@ -910,10 +1079,8 @@ class TorchSimulator:
                 better, curr_dist, best_dists
             )
 
-            ex: torch.Tensor = exit_pos[:, 0].to(torch.int64)
-            ey: torch.Tensor = exit_pos[:, 1].to(torch.int64)
-            reached_run: torch.Tensor = (
-                inb & (tx == ex) & (ty == ey)
+            reached_run: torch.Tensor = self.exit_visible(
+                px, py, new_headings, exit_pos, wall_bool
             )
 
             xs = px

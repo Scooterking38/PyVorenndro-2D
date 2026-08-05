@@ -12,6 +12,7 @@ champion) until the window is closed or Ctrl+C is pressed.
 
 import random
 import time
+import math
 from typing import Dict, Any, List, Optional, Tuple
 
 import numpy as np
@@ -30,6 +31,93 @@ from display.viewport import Viewport
 from display.network_graph import NetworkGraph
 from display.timeline_scrubber import TimelineScrubber
 from display.overlay_panel import OverlayPanel
+
+
+def _exit_visible_scalar(
+    x: float,
+    y: float,
+    heading: float,
+    map_data: MapData
+) -> bool:
+    """
+    Scalar vision-goal check: the exit is "seen" when its tile lies within the
+    agent's vision range and arc and an unobstructed ray reaches it before any
+    wall. Mirrors the batched CPU/GPU marches used during training.
+    """
+    max_dist: float = float(config.VISION_MAX_DIST)
+    half_arc: float = math.radians(float(config.VISION_ARC_ANGLE) / 2.0)
+
+    ex: int = int(map_data.exit_pos[0])
+    ey: int = int(map_data.exit_pos[1])
+    ex_c: float = ex + 0.5
+    ey_c: float = ey + 0.5
+
+    dx: float = ex_c - x
+    dy: float = ey_c - y
+    dist: float = math.sqrt((dx * dx) + (dy * dy))
+    if dist > max_dist:
+        return False
+
+    target_angle: float = math.atan2(dy, dx)
+    delta: float = (target_angle - heading) % (2.0 * math.pi)
+    if delta > math.pi:
+        delta -= 2.0 * math.pi
+    if abs(delta) > half_arc:
+        return False
+
+    tile_x: int = int(math.floor(x))
+    tile_y: int = int(math.floor(y))
+    if tile_x == ex and tile_y == ey:
+        return True
+    if dist <= 1e-9:
+        return False
+
+    dir_x: float = dx / dist
+    dir_y: float = dy / dist
+    step_x: int = 1 if dir_x > 0.0 else (-1 if dir_x < 0.0 else 0)
+    step_y: int = 1 if dir_y > 0.0 else (-1 if dir_y < 0.0 else 0)
+
+    t_delta_x: float = abs(1.0 / dir_x) if dir_x != 0.0 else float("inf")
+    t_delta_y: float = abs(1.0 / dir_y) if dir_y != 0.0 else float("inf")
+
+    if step_x > 0:
+        t_max_x: float = (tile_x + 1.0 - x) / dir_x
+    elif step_x < 0:
+        t_max_x = (tile_x - x) / dir_x
+    else:
+        t_max_x = float("inf")
+
+    if step_y > 0:
+        t_max_y: float = (tile_y + 1.0 - y) / dir_y
+    elif step_y < 0:
+        t_max_y = (tile_y - y) / dir_y
+    else:
+        t_max_y = float("inf")
+
+    max_iter: int = int(2.0 * max_dist) + 4
+    for _ in range(max_iter):
+        move_x: bool = t_max_x < t_max_y
+        hit_t: float = t_max_x if move_x else t_max_y
+        if move_x:
+            tile_x += step_x
+            t_max_x += t_delta_x
+        else:
+            tile_y += step_y
+            t_max_y += t_delta_y
+
+        if hit_t > max_dist:
+            return False
+        if tile_x == ex and tile_y == ey:
+            return True
+        if not (
+            0 <= tile_x < map_data.width
+            and 0 <= tile_y < map_data.height
+        ):
+            return False
+        if map_data.is_wall(tile_x, tile_y):
+            return False
+
+    return False
 
 
 class Episode:
@@ -197,7 +285,9 @@ class Episode:
             state.health = min(1.0, state.health + heal_amount)
             state.best_step_dist = curr_dist
 
-        if tx == self.map_data.exit_pos[0] and ty == self.map_data.exit_pos[1]:
+        if _exit_visible_scalar(
+            state.x, state.y, state.heading, self.map_data
+        ):
             state.has_reached_exit = True
 
         face: str = PlayerExpress.resolve_face(

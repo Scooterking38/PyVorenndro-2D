@@ -16,6 +16,7 @@ slowing down training.
 
 import time
 import random
+import math
 import multiprocessing as mp
 from collections import deque
 from concurrent.futures import ProcessPoolExecutor
@@ -33,6 +34,124 @@ from entities.player_state import PlayerState
 from training.agent import Agent
 from training.fitness import FitnessEvaluator
 from training.metrics import MetricsRecorder
+
+
+def _exit_visible_np(
+    xs: np.ndarray,
+    ys: np.ndarray,
+    headings: np.ndarray,
+    exit_pos: np.ndarray,
+    wall_grids: np.ndarray
+) -> np.ndarray:
+    """
+    Vectorized vision-goal check: the exit is "seen" when its tile lies within
+    the agent's vision range and arc and an unobstructed supercover ray from
+    (xs, ys) reaches it before any wall. Mirrors the GPU DDA march.
+    """
+    n: int = int(xs.shape[0])
+    if n == 0:
+        return np.zeros(0, dtype=np.bool_)
+
+    h: int = int(wall_grids.shape[1])
+    w: int = int(wall_grids.shape[2])
+    max_dist: float = float(config.VISION_MAX_DIST)
+    half_arc: float = math.radians(float(config.VISION_ARC_ANGLE) / 2.0)
+
+    ex: np.ndarray = exit_pos[:, 0].astype(np.int64)
+    ey: np.ndarray = exit_pos[:, 1].astype(np.int64)
+    ex_c: np.ndarray = ex.astype(np.float64) + 0.5
+    ey_c: np.ndarray = ey.astype(np.float64) + 0.5
+
+    dx: np.ndarray = ex_c - xs
+    dy: np.ndarray = ey_c - ys
+    dist: np.ndarray = np.sqrt((dx * dx) + (dy * dy))
+    in_range: np.ndarray = dist <= max_dist
+
+    target_angle: np.ndarray = np.arctan2(dy, dx)
+    delta: np.ndarray = (target_angle - headings) % (2.0 * math.pi)
+    delta = np.where(delta > math.pi, delta - (2.0 * math.pi), delta)
+    in_arc: np.ndarray = np.abs(delta) <= half_arc
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        safe: np.ndarray = dist > 1e-9
+        dir_x: np.ndarray = np.where(safe, dx / dist, 0.0)
+        dir_y: np.ndarray = np.where(safe, dy / dist, 0.0)
+
+        tile_x: np.ndarray = np.floor(xs).astype(np.int64)
+        tile_y: np.ndarray = np.floor(ys).astype(np.int64)
+        rows: np.ndarray = np.arange(n)
+
+        at_exit: np.ndarray = (tile_x == ex) & (tile_y == ey)
+        visible: np.ndarray = at_exit.copy()
+        done: np.ndarray = at_exit.copy()
+
+        step_x: np.ndarray = np.where(
+            dir_x > 0.0, 1, np.where(dir_x < 0.0, -1, 0)
+        ).astype(np.int64)
+        step_y: np.ndarray = np.where(
+            dir_y > 0.0, 1, np.where(dir_y < 0.0, -1, 0)
+        ).astype(np.int64)
+
+        t_delta_x: np.ndarray = np.where(
+            np.abs(dir_x) > 1e-9, np.abs(1.0 / dir_x), np.inf
+        )
+        t_delta_y: np.ndarray = np.where(
+            np.abs(dir_y) > 1e-9, np.abs(1.0 / dir_y), np.inf
+        )
+        t_max_x: np.ndarray = np.where(
+            step_x > 0,
+            (tile_x.astype(np.float64) + 1.0 - xs) / dir_x,
+            np.where(
+                step_x < 0,
+                (tile_x.astype(np.float64) - xs) / dir_x,
+                np.inf,
+            ),
+        )
+        t_max_y: np.ndarray = np.where(
+            step_y > 0,
+            (tile_y.astype(np.float64) + 1.0 - ys) / dir_y,
+            np.where(
+                step_y < 0,
+                (tile_y.astype(np.float64) - ys) / dir_y,
+                np.inf,
+            ),
+        )
+
+        max_iter: int = int(2.0 * max_dist) + 4
+        is_wall_grid: np.ndarray = wall_grids.astype(np.bool_)
+
+        for _ in range(max_iter):
+            active: np.ndarray = ~done
+            move_x: np.ndarray = (t_max_x < t_max_y) & active
+            hit_t: np.ndarray = np.where(move_x, t_max_x, t_max_y)
+            tile_x = np.where(move_x, tile_x + step_x, tile_x).astype(np.int64)
+            tile_y = np.where(move_x, tile_y, tile_y + step_y).astype(np.int64)
+            t_max_x = np.where(move_x, t_max_x + t_delta_x, t_max_x)
+            t_max_y = np.where(move_x, t_max_y, t_max_y + t_delta_y)
+
+            out_of_range: np.ndarray = active & (hit_t > max_dist)
+
+            inb: np.ndarray = (
+                (tile_x >= 0) & (tile_x < w) & (tile_y >= 0) & (tile_y < h)
+            )
+            txc: np.ndarray = np.clip(tile_x, 0, w - 1)
+            tyc: np.ndarray = np.clip(tile_y, 0, h - 1)
+            is_wall: np.ndarray = is_wall_grid[rows, tyc, txc]
+
+            hit_exit: np.ndarray = (
+                active & ~out_of_range & (tile_x == ex) & (tile_y == ey)
+            )
+            blocked: np.ndarray = (
+                active & ~out_of_range & ~hit_exit & (inb & is_wall)
+            )
+            edge: np.ndarray = (
+                active & ~out_of_range & ~hit_exit & ~inb
+            )
+
+            visible = visible | hit_exit
+            done = done | out_of_range | hit_exit | blocked | edge
+
+    return visible & in_range & in_arc
 
 
 def _simulate_runs_worker(
@@ -204,9 +323,13 @@ def _simulate_runs_worker(
             best_dists[active]
         )
 
-        ex: np.ndarray = exit_pos[active, 0]
-        ey: np.ndarray = exit_pos[active, 1]
-        reached_run: np.ndarray = inb & (tx == ex) & (ty == ey)
+        reached_run: np.ndarray = _exit_visible_np(
+            px,
+            py,
+            new_heading,
+            exit_pos[active],
+            wall_grids[active],
+        )
 
         xs[active] = px
         ys[active] = py
