@@ -13,9 +13,9 @@ FPS: int = 60  # hertz
 # ------ World & Map Parameters ------
 
 MAP_TYPE: str = "BRANCHING WALLS"  # style
-MAP_WIDTH: int = 12  # tiles
-MAP_HEIGHT: int = 9  # tiles
-TILE_SIZE: int = 24  # pixels
+MAP_WIDTH: int = 24  # tiles
+MAP_HEIGHT: int = 18  # tiles
+TILE_SIZE: int = 32  # pixels
 WALL_DENSITY: float = 0.45  # ratio
 MAX_MAP_GEN_ATTEMPTS: int = 100  # attempts
 MIN_PATH_DIFFICULTY_RATIO: float = 0.85  # ratio
@@ -24,7 +24,7 @@ MIN_PATH_DIFFICULTY_RATIO: float = 0.85  # ratio
 
 VISION_RAYS: int = 9  # rays
 VISION_ARC_ANGLE: float = 120.0  # degrees
-VISION_MAX_DIST: float = 6.0  # tiles
+VISION_MAX_DIST: float = 12.0  # tiles
 
 # ------ Kinematics ------
 
@@ -65,7 +65,7 @@ INCLUDE_BFS_SENSOR: bool = False
 LEARNING_GENERATIONS: int = 100  # generations
 SIMULATION_RUNS: int = 100  # total parallel simulations per generation
 POPULATION_SIZE: int = 2  # candidate agents evaluated per generation (1 champion + offspring)
-MAX_SIMULATION_STEPS: int = 1000  # ticks
+MAX_SIMULATION_STEPS: int = 2000  # ticks
 MAP_REGIME_GENERATIONS: int = 1  # max generations per map before regenerating
 REGIME_MIN_GENERATIONS: int = 8  # minimum gens before mastery-based switch
 REGIME_SOLVE_TARGET: int = 1  # solvers required to switch map early
@@ -108,7 +108,7 @@ TRAINING_BACKEND: str = "auto"
 # When the GPU backend is active these replace the CPU defaults so a single
 # champion generation runs thousands of parallel simulations on the device.
 
-SIMULATION_RUNS_GPU: int = 65536  # total parallel simulations per GPU generation
+SIMULATION_RUNS_GPU: int = 32768  # total parallel simulations per GPU generation
 POPULATION_SIZE_GPU: int = 32  # candidate agents evaluated per GPU generation
 
 # Hardware-aware auto-configuration. On startup the trainer measures the real
